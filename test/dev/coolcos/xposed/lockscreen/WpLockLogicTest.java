@@ -1,0 +1,132 @@
+package dev.coolcos.xposed.lockscreen;
+
+import java.util.Arrays;
+import java.util.Calendar;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+
+/** Host JVM assertions verifying pure WM10 lock screen logic. Run with `java -ea`. */
+public final class WpLockLogicTest {
+    public static void main(String[] args) {
+        testOnePlusRedHourDigits();
+        testDateFormatting();
+        testQuickBadgesAggregation();
+        testDetailedStatusPriority();
+        testGestureAndUdfps();
+        testMonochromeIconExtraction();
+        System.out.println("WpLockLogicTest: ALL PASSED");
+    }
+
+    private static void testOnePlusRedHourDigits() {
+        assert WpLockLogic.onePlusRedDigitIndices("13:05").equals(Collections.singletonList(0));
+        assert WpLockLogic.onePlusRedDigitIndices("11:11").equals(Arrays.asList(0, 1));
+        assert WpLockLogic.onePlusRedDigitIndices("01:15").equals(Collections.singletonList(1));
+        assert WpLockLogic.onePlusRedDigitIndices("1:19").equals(Collections.singletonList(0));
+        assert WpLockLogic.onePlusRedDigitIndices("23:11").isEmpty();
+        assert WpLockLogic.onePlusRedDigitIndices("09:05").isEmpty();
+
+        Calendar c = Calendar.getInstance();
+        c.set(2026, Calendar.DECEMBER, 14, 13, 5, 0);
+        assert "13:05".equals(WpLockLogic.formatClockText(c.getTime(), true));
+        assert "1:05".equals(WpLockLogic.formatClockText(c.getTime(), false));
+    }
+
+    private static void testDateFormatting() {
+        Calendar c = Calendar.getInstance();
+        c.set(2026, Calendar.DECEMBER, 14, 13, 5, 0);
+        String zh = WpLockLogic.formatWm10Date(c.getTime(), Locale.SIMPLIFIED_CHINESE);
+        assert zh.contains("12月14日") : "Unexpected zh date: " + zh;
+        String en = WpLockLogic.formatWm10Date(c.getTime(), Locale.US);
+        assert "Monday, December 14".equals(en) : "Unexpected en date: " + en;
+    }
+
+    private static void testQuickBadgesAggregation() {
+        List<WpLockLogic.RawNotif> notifs = Arrays.asList(
+                new WpLockLogic.RawNotif("android", "Sys", "ignored", 999, 1, false, false, null),
+                new WpLockLogic.RawNotif("com.tencent.mm", "Alice", "hi", 100, 1, false, false, "icon1"),
+                new WpLockLogic.RawNotif("com.tencent.mm", "Bob", "yo", 300, 2, false, false, "icon2"),
+                new WpLockLogic.RawNotif("com.tencent.mm", "Summary", "", 305, 3, false, true, "sum"),
+                new WpLockLogic.RawNotif("com.music", "Playing", "Song", 500, 1, true, false, "m"),
+                new WpLockLogic.RawNotif("com.mail", "Work", "PR", 250, 1, false, false, "mail"),
+                new WpLockLogic.RawNotif("com.sms", "Bank", "Code", 400, 1, false, false, "sms"),
+                new WpLockLogic.RawNotif("com.a", "A", "a", 50, 1, false, false, "a"),
+                new WpLockLogic.RawNotif("com.b", "B", "b", 60, 1, false, false, "b"),
+                new WpLockLogic.RawNotif("com.c", "C", "c", 70, 1, false, false, "c")
+        );
+        List<WpLockLogic.QuickBadge> badges = WpLockLogic.buildQuickBadges(notifs);
+        assert badges.size() == 5 : "Expected cap at 5, got " + badges.size();
+        assert "com.sms".equals(badges.get(0).pkg) && badges.get(0).count == 1;
+        assert "com.tencent.mm".equals(badges.get(1).pkg) && badges.get(1).count == 3;
+        assert "icon2".equals(badges.get(1).iconPayload);
+        assert "com.mail".equals(badges.get(2).pkg);
+    }
+
+    private static void testDetailedStatusPriority() {
+        WpLockLogic.DetailedStatus s1 = WpLockLogic.buildDetailedStatus(
+                Collections.singletonList(new WpLockLogic.RawNotif("com.tencent.mm", "张三", "下午开会", 10, 1, false, false, null)),
+                true, 80, "周二 07:30", true);
+        assert "张三".equals(s1.line1) && "下午开会".equals(s1.line2);
+
+        WpLockLogic.DetailedStatus s2 = WpLockLogic.buildDetailedStatus(
+                Collections.emptyList(), true, 84, "周二 07:30", true);
+        assert s2.line1.contains("84%");
+
+        WpLockLogic.DetailedStatus s3 = WpLockLogic.buildDetailedStatus(
+                Collections.emptyList(), false, 84, "周二 07:30", true);
+        assert "下个闹钟".equals(s3.line1) && "周二 07:30".equals(s3.line2);
+    }
+
+    private static void testGestureAndUdfps() {
+        // 1440x3168 @ density 4.0 (OnePlus 12)
+        assert !WpLockLogic.shouldDismissOnRelease(-100f, -100f, 3168, 4f);
+        assert WpLockLogic.shouldDismissOnRelease(-500f, -100f, 3168, 4f);
+        assert WpLockLogic.shouldDismissOnRelease(-150f, -3500f, 3168, 4f);
+        assert !WpLockLogic.shouldDismissOnRelease(-50f, -3500f, 3168, 4f);
+
+        // OnePlus 12 UDFPS center at (720, 3168 - 816 = 2352), radius 144
+        assert WpLockLogic.isInsideUdfpsZone(720f, 2352f, 1440, 3168, 816f, 144f);
+        // Bottom-left clock area (200, 2900) must NOT be inside UDFPS zone
+        assert !WpLockLogic.isInsideUdfpsZone(200f, 2900f, 1440, 3168, 816f, 144f);
+    }
+
+    private static void testMonochromeIconExtraction() {
+        int s = 24;
+        // 1. Colored card icon (WeChat-style green square with white inner glyph)
+        int[] wechat = new int[s * s];
+        for (int y = 0; y < s; y++) {
+            for (int x = 0; x < s; x++) {
+                boolean inner = x >= 7 && x <= 16 && y >= 8 && y <= 15;
+                wechat[y * s + x] = inner ? 0xFFFFFFFF : 0xFF07C160;
+            }
+        }
+        assert WpLockLogic.extractMonochromePixels(wechat, s, s);
+        assert ((wechat[4 * s + 4] >>> 24) & 0xFF) == 0 : "Green bg should become transparent";
+        assert ((wechat[11 * s + 11] >>> 24) & 0xFF) == 255 : "Inner white glyph should stay opaque";
+
+        // 2. White card icon with dark glyph (QQ-style white rounded square with black penguin)
+        int[] qq = new int[s * s];
+        for (int y = 0; y < s; y++) {
+            for (int x = 0; x < s; x++) {
+                boolean corner = (x < 3 || x >= s - 3) && (y < 3 || y >= s - 3);
+                boolean penguin = x >= 8 && x <= 15 && y >= 6 && y <= 18;
+                qq[y * s + x] = corner ? 0x00000000 : (penguin ? 0xFF111111 : 0xFFFFFFFF);
+            }
+        }
+        assert WpLockLogic.extractMonochromePixels(qq, s, s);
+        assert ((qq[5 * s + 5] >>> 24) & 0xFF) == 0 : "White card bg should become transparent";
+        assert ((qq[12 * s + 12] >>> 24) & 0xFF) == 255 : "Dark penguin should become crisp white";
+
+        // 3. Standard Android transparent monochrome glyph
+        int[] aosp = new int[s * s];
+        for (int y = 0; y < s; y++) {
+            for (int x = 0; x < s; x++) {
+                boolean stroke = (x == 12 && y >= 4 && y <= 19) || (y == 12 && x >= 4 && x <= 19);
+                aosp[y * s + x] = stroke ? 0xFF333333 : 0x00000000;
+            }
+        }
+        assert WpLockLogic.extractMonochromePixels(aosp, s, s);
+        assert ((aosp[0] >>> 24) & 0xFF) == 0;
+        assert aosp[12 * s + 12] == 0xFFFFFFFF;
+    }
+}
