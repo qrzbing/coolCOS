@@ -48,13 +48,18 @@ final class WpLockCurtainView extends FrameLayout {
 
     interface Callbacks {
         void onDismissRequested();
-        void onCameraRequested();
+        void onCornerActionRequested();
         void onMediaAction(int action);
     }
 
     static final int MEDIA_PREV = 1;
     static final int MEDIA_PLAY_PAUSE = 2;
     static final int MEDIA_NEXT = 3;
+
+    static final int CORNER_MODE_NONE = 0;
+    static final int CORNER_MODE_CAMERA = 1;
+    static final int CORNER_MODE_FLASHLIGHT = 2;
+    static final int CORNER_MODE_APP = 3;
 
     // OnePlus 12 optical UDFPS calibration (measured via OnScreenFingerprintUiMech dump).
     private static final float UDFPS_CENTER_MARGIN_BOTTOM_DP = 204f;
@@ -101,6 +106,8 @@ final class WpLockCurtainView extends FrameLayout {
     private boolean mCharging;
     private boolean mWifiConnected;
     private boolean mFaceUnlocked;
+    private int mCornerMode = CORNER_MODE_CAMERA;
+    private boolean mFlashlightOn;
 
     WpLockCurtainView(Context context, Callbacks callbacks) {
         super(context);
@@ -249,7 +256,7 @@ final class WpLockCurtainView extends FrameLayout {
         mQuickStatusRow.setVisibility(View.GONE);
         bottomBlock.addView(mQuickStatusRow, qsLp);
 
-        // 6. Bottom-right minimalist WM10 Camera shortcut (uses icon pack drawable when set)
+        // 6. Bottom-right minimalist WM10 corner shortcut (camera / flashlight / custom app / hidden)
         mCameraBtn = new FrameLayout(context);
         mCameraGlyph = new WireGlyphView(context, WireGlyphView.GLYPH_CAMERA);
         mCameraBtn.addView(mCameraGlyph, new LayoutParams(
@@ -261,10 +268,10 @@ final class WpLockCurtainView extends FrameLayout {
         camIconLp.gravity = Gravity.CENTER;
         mCameraBtn.addView(mCameraIconView, camIconLp);
 
-        LayoutParams camLp = new LayoutParams(dp(44), dp(44));
+        LayoutParams camLp = new LayoutParams(dp(52), dp(52));
         camLp.gravity = Gravity.BOTTOM | Gravity.END;
         camLp.rightMargin = dp(14);
-        camLp.bottomMargin = dp(10);
+        camLp.bottomMargin = dp(14);
         addView(mCameraBtn, camLp);
 
         updateClockAndDate();
@@ -331,15 +338,53 @@ final class WpLockCurtainView extends FrameLayout {
         }
     }
 
-    void setCameraIconDrawable(Drawable drawable) {
-        if (drawable != null) {
-            mCameraIconView.setImageDrawable(drawable);
-            mCameraIconView.setVisibility(View.VISIBLE);
-            mCameraGlyph.setVisibility(View.GONE);
-        } else {
+    void setCornerShortcut(int mode, Drawable drawable, boolean fromIconPack, boolean flashlightOn) {
+        mCornerMode = mode;
+        mFlashlightOn = flashlightOn;
+        if (mode == CORNER_MODE_NONE) {
+            mCameraBtn.setVisibility(View.GONE);
+            mCameraIconView.setImageDrawable(null);
+            return;
+        }
+        mCameraBtn.setVisibility(View.VISIBLE);
+        if (mode == CORNER_MODE_FLASHLIGHT) {
             mCameraIconView.setImageDrawable(null);
             mCameraIconView.setVisibility(View.GONE);
+            mCameraGlyph.setGlyph(flashlightOn
+                    ? WireGlyphView.GLYPH_FLASHLIGHT_ON : WireGlyphView.GLYPH_FLASHLIGHT);
             mCameraGlyph.setVisibility(View.VISIBLE);
+            return;
+        }
+        if (drawable != null) {
+            if (fromIconPack) {
+                mCameraIconView.setImageDrawable(drawable);
+                mCameraIconView.setVisibility(View.VISIBLE);
+                mCameraGlyph.setVisibility(View.GONE);
+                return;
+            }
+            Bitmap mono = toMonochromeBadgeBitmap(drawable, dp(28));
+            if (mono != null) {
+                mCameraIconView.setImageBitmap(mono);
+                mCameraIconView.setVisibility(View.VISIBLE);
+                mCameraGlyph.setVisibility(View.GONE);
+                return;
+            }
+        }
+        mCameraIconView.setImageDrawable(null);
+        mCameraIconView.setVisibility(View.GONE);
+        mCameraGlyph.setGlyph(mode == CORNER_MODE_APP
+                ? WireGlyphView.GLYPH_APP : WireGlyphView.GLYPH_CAMERA);
+        mCameraGlyph.setVisibility(View.VISIBLE);
+    }
+
+    void setFlashlightActive(boolean on) {
+        if (mFlashlightOn == on) {
+            return;
+        }
+        mFlashlightOn = on;
+        if (mCornerMode == CORNER_MODE_FLASHLIGHT) {
+            mCameraGlyph.setGlyph(on
+                    ? WireGlyphView.GLYPH_FLASHLIGHT_ON : WireGlyphView.GLYPH_FLASHLIGHT);
         }
     }
 
@@ -470,7 +515,10 @@ final class WpLockCurtainView extends FrameLayout {
         mDismissing = false;
         mTracking = false;
         mDragging = false;
-        mPressedControl = 0;
+        if (mPressedControl != 0) {
+            setControlPressedFeedback(mPressedControl, false);
+            mPressedControl = 0;
+        }
         recycleVelocityTracker();
         setCurtainWallpaperActive(false);
         setTranslationY(0f);
@@ -511,12 +559,13 @@ final class WpLockCurtainView extends FrameLayout {
             if (rawY < dp(42)) {
                 return false;
             }
-            // Check direct tap controls first (media buttons + bottom-right camera).
-            int hit = hitTestControl(rawX, rawY);
+            // Check direct tap controls first (media buttons + bottom-right corner shortcut).
+            int hit = hitTestControl(rawX, rawY, false);
             if (hit != 0) {
                 mPressedControl = hit;
                 mDownRawX = rawX;
                 mDownRawY = rawY;
+                setControlPressedFeedback(hit, true);
                 return true;
             }
             // Leave OnePlus 12 optical fingerprint sensor area completely untouched.
@@ -538,15 +587,18 @@ final class WpLockCurtainView extends FrameLayout {
             if (action == MotionEvent.ACTION_UP) {
                 int pressed = mPressedControl;
                 mPressedControl = 0;
-                if (hitTestControl(rawX, rawY) == pressed && mCallbacks != null) {
+                setControlPressedFeedback(pressed, false);
+                if (hitTestControl(rawX, rawY, true) == pressed && mCallbacks != null) {
                     if (pressed == 4) {
-                        mCallbacks.onCameraRequested();
+                        mCallbacks.onCornerActionRequested();
                     } else {
                         mCallbacks.onMediaAction(pressed);
                     }
                 }
             } else if (action == MotionEvent.ACTION_CANCEL) {
+                int pressed = mPressedControl;
                 mPressedControl = 0;
+                setControlPressedFeedback(pressed, false);
             }
             return true;
         }
@@ -601,26 +653,41 @@ final class WpLockCurtainView extends FrameLayout {
         return true;
     }
 
-    private int hitTestControl(float rawX, float rawY) {
+    private int hitTestControl(float rawX, float rawY, boolean generousRelease) {
+        float mediaSlop = dp(generousRelease ? 16 : 6);
+        float cornerSlop = dp(generousRelease ? 24 : 12);
         if (mMediaBar.getVisibility() == View.VISIBLE) {
-            if (isPointInsideView(mMediaPrevBtn, rawX, rawY)) return MEDIA_PREV;
-            if (isPointInsideView(mMediaPlayPauseBtn, rawX, rawY)) return MEDIA_PLAY_PAUSE;
-            if (isPointInsideView(mMediaNextBtn, rawX, rawY)) return MEDIA_NEXT;
+            if (isPointInsideView(mMediaPrevBtn, rawX, rawY, mediaSlop)) return MEDIA_PREV;
+            if (isPointInsideView(mMediaPlayPauseBtn, rawX, rawY, mediaSlop)) return MEDIA_PLAY_PAUSE;
+            if (isPointInsideView(mMediaNextBtn, rawX, rawY, mediaSlop)) return MEDIA_NEXT;
         }
-        if (isPointInsideView(mCameraBtn, rawX, rawY)) {
+        if (isPointInsideView(mCameraBtn, rawX, rawY, cornerSlop)) {
             return 4;
         }
         return 0;
     }
 
-    private boolean isPointInsideView(View v, float rawX, float rawY) {
+    private void setControlPressedFeedback(int controlId, boolean pressed) {
+        View target = null;
+        if (controlId == MEDIA_PREV) target = mMediaPrevBtn;
+        else if (controlId == MEDIA_PLAY_PAUSE) target = mMediaPlayPauseBtn;
+        else if (controlId == MEDIA_NEXT) target = mMediaNextBtn;
+        else if (controlId == 4) target = mCameraBtn;
+        if (target == null) return;
+        target.setAlpha(pressed ? 0.45f : 1f);
+        float s = pressed ? 0.88f : 1f;
+        target.setScaleX(s);
+        target.setScaleY(s);
+    }
+
+    private boolean isPointInsideView(View v, float rawX, float rawY, float slopPx) {
         if (v == null || v.getVisibility() != View.VISIBLE || v.getWidth() <= 0) {
             return false;
         }
         int[] loc = new int[2];
         v.getLocationOnScreen(loc);
-        return rawX >= loc[0] && rawX <= loc[0] + v.getWidth()
-                && rawY >= loc[1] && rawY <= loc[1] + v.getHeight();
+        return rawX >= loc[0] - slopPx && rawX <= loc[0] + v.getWidth() + slopPx
+                && rawY >= loc[1] - slopPx && rawY <= loc[1] + v.getHeight() + slopPx;
     }
 
     private void animateCurtainDismiss() {
@@ -853,6 +920,9 @@ final class WpLockCurtainView extends FrameLayout {
         static final int GLYPH_PAUSE = 3;
         static final int GLYPH_NEXT = 4;
         static final int GLYPH_CAMERA = 5;
+        static final int GLYPH_FLASHLIGHT = 6;
+        static final int GLYPH_FLASHLIGHT_ON = 7;
+        static final int GLYPH_APP = 8;
 
         private int mGlyph;
         private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -932,6 +1002,47 @@ final class WpLockCurtainView extends FrameLayout {
                     canvas.drawPath(mPath, mPaint);
                     // Lens circle
                     canvas.drawCircle(cx, mRect.centerY(), 3.8f * mDensity, mPaint);
+                    break;
+                }
+                case GLYPH_FLASHLIGHT:
+                case GLYPH_FLASHLIGHT_ON: {
+                    boolean on = (mGlyph == GLYPH_FLASHLIGHT_ON);
+                    int prevColor = mPaint.getColor();
+                    mPaint.setColor(on ? 0xFFFFE082 : 0xEBFFFFFF);
+                    float headW = 6.2f * mDensity;
+                    float bodyW = 3.1f * mDensity;
+                    float topY = cy - (on ? 4.8f : 7.2f) * mDensity;
+                    float neckY = topY + 5.2f * mDensity;
+                    float botY = topY + 16.0f * mDensity;
+                    mPath.reset();
+                    mPath.moveTo(cx - headW, topY);
+                    mPath.lineTo(cx + headW, topY);
+                    mPath.lineTo(cx + bodyW, neckY);
+                    mPath.lineTo(cx + bodyW, botY);
+                    mPath.lineTo(cx - bodyW, botY);
+                    mPath.lineTo(cx - bodyW, neckY);
+                    mPath.close();
+                    canvas.drawPath(mPath, mPaint);
+                    canvas.drawLine(cx, neckY + 3.0f * mDensity, cx, neckY + 6.0f * mDensity, mPaint);
+                    if (on) {
+                        // Light rays above torch head when active
+                        float rayBase = topY - 2.6f * mDensity;
+                        canvas.drawLine(cx, rayBase, cx, rayBase - 3.6f * mDensity, mPaint);
+                        canvas.drawLine(cx - 4.2f * mDensity, rayBase + 0.5f * mDensity,
+                                cx - 6.2f * mDensity, rayBase - 2.6f * mDensity, mPaint);
+                        canvas.drawLine(cx + 4.2f * mDensity, rayBase + 0.5f * mDensity,
+                                cx + 6.2f * mDensity, rayBase - 2.6f * mDensity, mPaint);
+                    }
+                    mPaint.setColor(prevColor);
+                    break;
+                }
+                case GLYPH_APP: {
+                    float half = 8.0f * mDensity;
+                    float gap = 2.6f * mDensity;
+                    canvas.drawRect(cx - half, cy - half, cx - gap * 0.5f, cy - gap * 0.5f, mPaint);
+                    canvas.drawRect(cx + gap * 0.5f, cy - half, cx + half, cy - gap * 0.5f, mPaint);
+                    canvas.drawRect(cx - half, cy + gap * 0.5f, cx - gap * 0.5f, cy + half, mPaint);
+                    canvas.drawRect(cx + gap * 0.5f, cy + gap * 0.5f, cx + half, cy + half, mPaint);
                     break;
                 }
                 default:

@@ -20,6 +20,7 @@ public final class WpLockLogicTest {
         testGestureAndUdfps();
         testMonochromeIconExtraction();
         testAppfilterParsingAndResolution();
+        testCornerActionNormalization();
         System.out.println("WpLockLogicTest: ALL PASSED");
     }
 
@@ -181,5 +182,21 @@ public final class WpLockLogicTest {
                 new WpLockLogic.RawNotif("com.tencent.mm", "B", "2", 20, 1, false, false, "pack", true)
         ));
         assert badges.size() == 1 && badges.get(0).fromIconPack && "pack".equals(badges.get(0).iconPayload);
+    }
+
+    private static void testCornerActionNormalization() {
+        assert WpLockLogic.CORNER_CAMERA.equals(WpLockLogic.normalizeCornerAction(null));
+        assert WpLockLogic.CORNER_CAMERA.equals(WpLockLogic.normalizeCornerAction(""));
+        assert WpLockLogic.CORNER_CAMERA.equals(WpLockLogic.normalizeCornerAction("  @camera "));
+        assert WpLockLogic.CORNER_FLASHLIGHT.equals(WpLockLogic.normalizeCornerAction("@flashlight"));
+        assert WpLockLogic.CORNER_NONE.equals(WpLockLogic.normalizeCornerAction("@none"));
+        assert "pkg:com.tencent.mm".equals(WpLockLogic.normalizeCornerAction("pkg: com.tencent.mm "));
+        assert WpLockLogic.CORNER_CAMERA.equals(WpLockLogic.normalizeCornerAction("pkg:   "));
+        assert WpLockLogic.CORNER_CAMERA.equals(WpLockLogic.normalizeCornerAction("invalid"));
+
+        assert "com.tencent.mm".equals(WpLockLogic.cornerTargetPackage("pkg:com.tencent.mm"));
+        assert WpLockLogic.cornerTargetPackage("@camera") == null;
+        assert WpLockLogic.cornerTargetPackage("@flashlight") == null;
+        assert WpLockLogic.cornerTargetPackage("@none") == null;
     }
 }

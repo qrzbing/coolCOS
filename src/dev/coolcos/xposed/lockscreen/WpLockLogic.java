@@ -14,10 +14,14 @@ import java.util.Map;
  * Pure formatting, notification ranking, and gesture threshold logic for WM10 lock screen.
  * Kept free of Android runtime dependencies so it can be verified directly on the host JVM.
  */
-final class WpLockLogic {
+public final class WpLockLogic {
     /** Exact OnePlus red extracted from KeyguardClockBase CustomizedTextView. */
     static final int ONEPLUS_RED = 0xFFE62F2F;
     static final int MAX_QUICK_STATUS = 5;
+    public static final String CORNER_CAMERA = "@camera";
+    public static final String CORNER_FLASHLIGHT = "@flashlight";
+    public static final String CORNER_NONE = "@none";
+    public static final String CORNER_PKG_PREFIX = "pkg:";
 
     private WpLockLogic() {}
 
@@ -485,6 +489,39 @@ final class WpLockLogic {
         }
         if (fallbackAlias != null && !fallbackAlias.isEmpty()) {
             return map.get(fallbackAlias);
+        }
+        return null;
+    }
+
+    /** Normalizes the persisted corner shortcut preference value into a valid canonical token. */
+    public static String normalizeCornerAction(String raw) {
+        if (raw == null) {
+            return CORNER_CAMERA;
+        }
+        String s = raw.trim();
+        if (s.isEmpty() || CORNER_CAMERA.equals(s)) {
+            return CORNER_CAMERA;
+        }
+        if (CORNER_FLASHLIGHT.equals(s)) {
+            return CORNER_FLASHLIGHT;
+        }
+        if (CORNER_NONE.equals(s)) {
+            return CORNER_NONE;
+        }
+        if (s.startsWith(CORNER_PKG_PREFIX)) {
+            String pkg = s.substring(CORNER_PKG_PREFIX.length()).trim();
+            if (!pkg.isEmpty()) {
+                return CORNER_PKG_PREFIX + pkg;
+            }
+        }
+        return CORNER_CAMERA;
+    }
+
+    /** Extracts the target package name for a custom app shortcut, or null for built-in actions. */
+    public static String cornerTargetPackage(String raw) {
+        String norm = normalizeCornerAction(raw);
+        if (norm.startsWith(CORNER_PKG_PREFIX)) {
+            return norm.substring(CORNER_PKG_PREFIX.length());
         }
         return null;
     }

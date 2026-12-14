@@ -1,9 +1,11 @@
 package dev.coolcos.xposed.lockscreen;
 
+import android.app.ActivityOptions;
 import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.WallpaperManager;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -11,6 +13,8 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.Icon;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaController;
 import android.media.session.MediaSessionManager;
@@ -76,6 +80,9 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
     private volatile Object mNotifPipeline;
     private volatile Object mMediaManager;
     private volatile Object mDepthCtrl;
+    private volatile Object mCameraGestureHelper;
+    private volatile Object mActivityStarter;
+    private volatile Object mFlashlightCtrl;
 
     private WpLockCurtainView mCurtain;
     private final List<View> mSuppressedLockThemeViews = new ArrayList<>();
@@ -95,8 +102,10 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
     private int mAppliedBlur = -1;
     private volatile XSharedPreferences mPrefs;
     private volatile String mIconPackPkg = "";
+    private volatile String mCornerAction = WpLockLogic.CORNER_CAMERA;
     private volatile IconPack mIconPack;
-    private volatile int mIconPackLoadGen;
+    private volatile int mConfigLoadGen;
+    private volatile boolean mFallbackTorchOn;
 
     private final Runnable mSyncRunnable = new Runnable() {
         @Override
@@ -174,6 +183,7 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
             hookWallpaperController(cl);
             hookNotifications(cl);
             hookMediaManager(cl);
+            hookShortcutControllers(cl);
             log("Hooks installed in " + TARGET_PKG);
         } catch (Throwable t) {
             logError("Failed to install hooks", t);
@@ -576,6 +586,63 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
         XposedBridge.hookAllMethods(cls, "findAndUpdateMediaNotifications", mediaAfter);
     }
 
+    private void hookShortcutControllers(ClassLoader cl) {
+        Class<?> camCls = XposedHelpers.findClassIfExists(
+                "com.android.systemui.camera.CameraGestureHelper", cl);
+        if (camCls != null) {
+            XposedBridge.hookAllConstructors(camCls, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    mCameraGestureHelper = param.thisObject;
+                }
+            });
+        }
+
+        Class<?> starterCls = XposedHelpers.findClassIfExists(
+                "com.android.systemui.statusbar.phone.ActivityStarterImpl", cl);
+        if (starterCls != null) {
+            XposedBridge.hookAllConstructors(starterCls, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    mActivityStarter = param.thisObject;
+                }
+            });
+        }
+
+        Class<?> flashCls = XposedHelpers.findClassIfExists(
+                "com.android.systemui.statusbar.policy.FlashlightControllerImpl", cl);
+        if (flashCls != null) {
+            XposedBridge.hookAllConstructors(flashCls, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    mFlashlightCtrl = param.thisObject;
+                }
+            });
+            XposedBridge.hookAllMethods(flashCls, "dispatchListeners", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        mFlashlightCtrl = param.thisObject;
+                        if (param.args.length >= 2
+                                && Integer.valueOf(1).equals(param.args[0])
+                                && param.args[1] instanceof Boolean) {
+                            final boolean enabled = (Boolean) param.args[1];
+                            postMain(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (mCurtain != null) {
+                                        mCurtain.setFlashlightActive(enabled);
+                                    }
+                                }
+                            });
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+        }
+    }
+
     private void ensureCurtainAttached(FrameLayout shadeRoot) {
         if (shadeRoot == null) return;
         if (mCurtain != null && mCurtain.getParent() == shadeRoot) {
@@ -591,8 +658,8 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
             }
 
             @Override
-            public void onCameraRequested() {
-                launchSecureCamera();
+            public void onCornerActionRequested() {
+                handleCornerAction();
             }
 
             @Override
@@ -615,7 +682,7 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
             shadeRoot.getViewTreeObserver().addOnPreDrawListener(mPreDrawEnforcer);
         }
         refreshWallpaperAsync(true);
-        reloadIconPackAsync(true);
+        reloadConfigAsync(true);
         log("Attached WpLockCurtainView at index " + insertIdx + " / " + shadeRoot.getChildCount());
     }
 
@@ -676,7 +743,7 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
                 } else if (Intent.ACTION_SCREEN_ON.equals(act)) {
                     mCurtain.updateClockAndDate();
                     refreshWallpaperAsync(false);
-                    reloadIconPackAsync(false);
+                    reloadConfigAsync(false);
                     scheduleNotifRefresh();
                     scheduleMediaRefresh();
                     scheduleSync();
@@ -691,7 +758,7 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
         ctx.registerReceiver(new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                reloadIconPackAsync(true);
+                reloadConfigAsync(true);
             }
         }, cfgFilter, Context.RECEIVER_EXPORTED);
 
@@ -704,8 +771,8 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
         ctx.registerReceiver(new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                if (!mIconPackPkg.isEmpty()) {
-                    reloadIconPackAsync(true);
+                if (!mIconPackPkg.isEmpty() || WpLockLogic.cornerTargetPackage(mCornerAction) != null) {
+                    reloadConfigAsync(true);
                 }
             }
         }, pkgFilter);
@@ -995,16 +1062,169 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
         }
     }
 
+    private void handleCornerAction() {
+        String action = WpLockLogic.normalizeCornerAction(mCornerAction);
+        log("Corner shortcut tapped: " + action);
+        if (WpLockLogic.CORNER_NONE.equals(action)) {
+            return;
+        }
+        if (WpLockLogic.CORNER_FLASHLIGHT.equals(action)) {
+            toggleFlashlight();
+            return;
+        }
+        String targetPkg = WpLockLogic.cornerTargetPackage(action);
+        if (targetPkg != null) {
+            launchCustomApp(targetPkg);
+            return;
+        }
+        launchSecureCamera();
+    }
+
+    private void toggleFlashlight() {
+        try {
+            if (mFlashlightCtrl != null) {
+                Object cur = XposedHelpers.callMethod(mFlashlightCtrl, "isEnabled");
+                boolean next = !Boolean.TRUE.equals(cur);
+                XposedHelpers.callMethod(mFlashlightCtrl, "setFlashlight", next);
+                if (mCurtain != null) {
+                    mCurtain.setFlashlightActive(next);
+                }
+                return;
+            }
+        } catch (Throwable t) {
+            logError("FlashlightController toggle error", t);
+        }
+        Context ctx = mAppCtx;
+        if (ctx == null) return;
+        try {
+            CameraManager cm = ctx.getSystemService(CameraManager.class);
+            if (cm == null) return;
+            for (String id : cm.getCameraIdList()) {
+                CameraCharacteristics cc = cm.getCameraCharacteristics(id);
+                Boolean hasFlash = cc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
+                if (Boolean.TRUE.equals(hasFlash)
+                        && (facing == null || facing == CameraCharacteristics.LENS_FACING_BACK)) {
+                    boolean next = !mFallbackTorchOn;
+                    cm.setTorchMode(id, next);
+                    mFallbackTorchOn = next;
+                    if (mCurtain != null) {
+                        mCurtain.setFlashlightActive(next);
+                    }
+                    return;
+                }
+            }
+        } catch (Throwable t) {
+            logError("CameraManager torch fallback error", t);
+        }
+    }
+
+    private void launchCustomApp(String pkg) {
+        Context ctx = mAppCtx;
+        if (ctx == null || pkg == null || pkg.isEmpty()) return;
+        try {
+            Intent launch = ctx.getPackageManager().getLaunchIntentForPackage(pkg);
+            if (launch == null) {
+                log("No launch intent for custom corner app: " + pkg);
+                return;
+            }
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            if (mActivityStarter != null) {
+                XposedHelpers.callMethod(mActivityStarter, "postStartActivityDismissingKeyguard", launch, 0);
+                return;
+            }
+            requestSystemDismiss();
+            ctx.startActivity(launch);
+        } catch (Throwable t) {
+            logError("launchCustomApp error for " + pkg, t);
+        }
+    }
+
     private void launchSecureCamera() {
         Context ctx = mAppCtx;
         if (ctx == null) return;
         try {
-            Intent intent = new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            boolean kgSecure = readBooleanField(mKeyguardStateCtrl, "mSecure", false);
+            boolean canDismiss = readBooleanField(mKeyguardStateCtrl, "mCanDismissLockScreen", false);
+            ComponentName cam = IconPack.resolveCameraComponent(ctx.getPackageManager());
+
+            // Explicit component avoids ResolverActivity hijacks (e.g. AppManager ActivityInterceptor)
+            // that cannot draw over a locked keyguard.
+            Intent intent = new Intent((kgSecure && !canDismiss)
+                    ? MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE
+                    : MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA);
+            if (cam != null) {
+                intent.setComponent(cam);
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS);
+
+            if (kgSecure && !canDismiss) {
+                if (startActivityViaAtm(ctx, intent)) {
+                    return;
+                }
+                ctx.startActivity(intent, ActivityOptions.makeBasic().toBundle());
+                return;
+            }
+
+            if (mActivityStarter != null) {
+                XposedHelpers.callMethod(mActivityStarter, "postStartActivityDismissingKeyguard", intent, 0);
+                return;
+            }
             ctx.startActivity(intent);
         } catch (Throwable t) {
             logError("launchSecureCamera error", t);
+            try {
+                if (mCameraGestureHelper != null) {
+                    XposedHelpers.callMethod(mCameraGestureHelper, "launchCamera", 0);
+                }
+            } catch (Throwable ignored) {
+            }
         }
+    }
+
+    private boolean startActivityViaAtm(Context ctx, Intent intent) {
+        Object helper = mCameraGestureHelper;
+        if (helper == null) return false;
+        try {
+            Object atm = XposedHelpers.getObjectField(helper, "activityTaskManager");
+            Object userInteractor = XposedHelpers.getObjectField(helper, "selectedUserInteractor");
+            if (atm == null || userInteractor == null) return false;
+            int userId = (Integer) XposedHelpers.callMethod(userInteractor, "getSelectedUserId");
+            String basePkg = (String) XposedHelpers.callMethod(ctx, "getBasePackageName");
+            String attrTag = ctx.getAttributionTag();
+            String resolvedType = intent.resolveTypeIfNeeded(ctx.getContentResolver());
+            ActivityOptions opts = ActivityOptions.makeBasic();
+            try {
+                XposedHelpers.callMethod(opts, "setDisallowEnterPictureInPictureWhileLaunching", true);
+                XposedHelpers.callMethod(opts, "setRotationAnimationHint", 3);
+            } catch (Throwable ignored) {
+            }
+            for (java.lang.reflect.Method m : atm.getClass().getMethods()) {
+                if ("startActivityAsUser".equals(m.getName()) && m.getParameterTypes().length == 12) {
+                    m.invoke(atm,
+                            null, basePkg, attrTag, intent, resolvedType,
+                            null, null, 0, Intent.FLAG_ACTIVITY_NEW_TASK,
+                            null, opts.toBundle(), userId);
+                    return true;
+                }
+            }
+        } catch (Throwable t) {
+            logError("startActivityViaAtm fallback", t);
+        }
+        return false;
+    }
+
+    private boolean readFlashlightEnabled() {
+        try {
+            if (mFlashlightCtrl != null) {
+                return Boolean.TRUE.equals(XposedHelpers.callMethod(mFlashlightCtrl, "isEnabled"));
+            }
+        } catch (Throwable ignored) {
+        }
+        return mFallbackTorchOn;
     }
 
     private void dispatchMediaAction(int action) {
@@ -1188,7 +1408,7 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
         }
     }
 
-    private String readConfiguredIconPack() {
+    private String[] readConfiguredPrefs() {
         try {
             XSharedPreferences prefs = mPrefs;
             if (prefs == null || prefs.getFile() == null || !prefs.getFile().canRead()) {
@@ -1197,48 +1417,97 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
             }
             prefs.reload();
             String pkg = prefs.getString(CoolCosPrefs.KEY_LOCK_ICON_PACK, "");
-            return pkg == null ? "" : pkg.trim();
+            String corner = prefs.getString(CoolCosPrefs.KEY_LOCK_CORNER_ACTION, WpLockLogic.CORNER_CAMERA);
+            return new String[]{
+                    pkg == null ? "" : pkg.trim(),
+                    WpLockLogic.normalizeCornerAction(corner)
+            };
         } catch (Throwable t) {
-            logError("readConfiguredIconPack error", t);
-            return "";
+            logError("readConfiguredPrefs error", t);
+            return new String[]{"", WpLockLogic.CORNER_CAMERA};
         }
     }
 
-    private void reloadIconPackAsync(final boolean force) {
+    private void reloadConfigAsync(final boolean force) {
         final Context ctx = mAppCtx;
         if (ctx == null) return;
-        final int gen = ++mIconPackLoadGen;
+        final int gen = ++mConfigLoadGen;
         bgExecutor().execute(new Runnable() {
             @Override
             public void run() {
                 try {
-                    String desired = readConfiguredIconPack();
-                    if (!force && desired.equals(mIconPackPkg)
-                            && (desired.isEmpty() || mIconPack != null)) {
+                    String[] cfg = readConfiguredPrefs();
+                    String desiredPack = cfg[0];
+                    String desiredCorner = cfg[1];
+                    boolean packChanged = !desiredPack.equals(mIconPackPkg)
+                            || (!desiredPack.isEmpty() && mIconPack == null);
+                    boolean cornerChanged = !desiredCorner.equals(mCornerAction);
+                    if (!force && !packChanged && !cornerChanged) {
                         return;
                     }
-                    IconPack loaded = desired.isEmpty() ? null : IconPack.load(ctx, desired);
-                    if (gen != mIconPackLoadGen) {
+                    IconPack loaded = packChanged
+                            ? (desiredPack.isEmpty() ? null : IconPack.load(ctx, desiredPack))
+                            : mIconPack;
+                    if (gen != mConfigLoadGen) {
                         return;
                     }
-                    mIconPackPkg = desired;
+                    mIconPackPkg = desiredPack;
+                    mCornerAction = desiredCorner;
                     mIconPack = loaded;
+
                     int dpi = ctx.getResources().getDisplayMetrics().densityDpi;
-                    final Drawable camIcon = loaded != null ? loaded.loadForCamera(ctx, dpi) : null;
-                    log("Icon pack active=" + (loaded != null
+                    final int cornerMode;
+                    final Drawable cornerIcon;
+                    final boolean cornerFromPack;
+                    final boolean flashOn = readFlashlightEnabled();
+
+                    if (WpLockLogic.CORNER_NONE.equals(desiredCorner)) {
+                        cornerMode = WpLockCurtainView.CORNER_MODE_NONE;
+                        cornerIcon = null;
+                        cornerFromPack = false;
+                    } else if (WpLockLogic.CORNER_FLASHLIGHT.equals(desiredCorner)) {
+                        cornerMode = WpLockCurtainView.CORNER_MODE_FLASHLIGHT;
+                        cornerIcon = null;
+                        cornerFromPack = false;
+                    } else {
+                        String targetPkg = WpLockLogic.cornerTargetPackage(desiredCorner);
+                        if (targetPkg != null) {
+                            cornerMode = WpLockCurtainView.CORNER_MODE_APP;
+                            Drawable packDrawable = loaded != null
+                                    ? loaded.loadForPackage(ctx, targetPkg, dpi) : null;
+                            if (packDrawable != null) {
+                                cornerIcon = packDrawable;
+                                cornerFromPack = true;
+                            } else {
+                                Drawable appFallback = null;
+                                try {
+                                    appFallback = ctx.getPackageManager().getApplicationIcon(targetPkg);
+                                } catch (Throwable ignored) {
+                                }
+                                cornerIcon = appFallback;
+                                cornerFromPack = false;
+                            }
+                        } else {
+                            cornerMode = WpLockCurtainView.CORNER_MODE_CAMERA;
+                            cornerIcon = loaded != null ? loaded.loadForCamera(ctx, dpi) : null;
+                            cornerFromPack = (cornerIcon != null);
+                        }
+                    }
+
+                    log("Config active: pack=" + (loaded != null
                             ? loaded.getPackageName() + " (" + loaded.getMappedCount() + " entries)"
-                            : "system-default"));
+                            : "system-default") + ", corner=" + desiredCorner);
                     postMain(new Runnable() {
                         @Override
                         public void run() {
                             if (mCurtain != null) {
-                                mCurtain.setCameraIconDrawable(camIcon);
+                                mCurtain.setCornerShortcut(cornerMode, cornerIcon, cornerFromPack, flashOn);
                             }
                             refreshNotifications();
                         }
                     });
                 } catch (Throwable t) {
-                    logError("reloadIconPackAsync error", t);
+                    logError("reloadConfigAsync error", t);
                 }
             }
         });

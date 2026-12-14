@@ -201,7 +201,7 @@ public final class IconPack {
         return cls;
     }
 
-    private static ComponentName resolveCameraComponent(PackageManager pm) {
+    public static ComponentName resolveCameraComponent(PackageManager pm) {
         String[] actions = new String[]{
                 MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE,
                 MediaStore.ACTION_IMAGE_CAPTURE
