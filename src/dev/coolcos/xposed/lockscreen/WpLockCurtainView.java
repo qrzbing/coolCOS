@@ -84,7 +84,9 @@ final class WpLockCurtainView extends FrameLayout {
     private final TextView mDetailLine1View;
     private final TextView mDetailLine2View;
     private final LinearLayout mQuickStatusRow;
-    private final WireGlyphView mCameraBtn;
+    private final FrameLayout mCameraBtn;
+    private final WireGlyphView mCameraGlyph;
+    private final ImageView mCameraIconView;
 
     private boolean mTracking;
     private boolean mDragging;
@@ -242,13 +244,23 @@ final class WpLockCurtainView extends FrameLayout {
         mQuickStatusRow.setOrientation(LinearLayout.HORIZONTAL);
         mQuickStatusRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams qsLp = new LinearLayout.LayoutParams(
-                LayoutParams.WRAP_CONTENT, dp(22));
+                LayoutParams.WRAP_CONTENT, dp(24));
         qsLp.topMargin = dp(8);
         mQuickStatusRow.setVisibility(View.GONE);
         bottomBlock.addView(mQuickStatusRow, qsLp);
 
-        // 6. Bottom-right minimalist WM10 wireframe Camera shortcut
-        mCameraBtn = new WireGlyphView(context, WireGlyphView.GLYPH_CAMERA);
+        // 6. Bottom-right minimalist WM10 Camera shortcut (uses icon pack drawable when set)
+        mCameraBtn = new FrameLayout(context);
+        mCameraGlyph = new WireGlyphView(context, WireGlyphView.GLYPH_CAMERA);
+        mCameraBtn.addView(mCameraGlyph, new LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        mCameraIconView = new ImageView(context);
+        mCameraIconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        mCameraIconView.setVisibility(View.GONE);
+        LayoutParams camIconLp = new LayoutParams(dp(26), dp(26));
+        camIconLp.gravity = Gravity.CENTER;
+        mCameraBtn.addView(mCameraIconView, camIconLp);
+
         LayoutParams camLp = new LayoutParams(dp(44), dp(44));
         camLp.gravity = Gravity.BOTTOM | Gravity.END;
         camLp.rightMargin = dp(14);
@@ -316,6 +328,18 @@ final class WpLockCurtainView extends FrameLayout {
     void setWallpaperDrawable(Drawable drawable) {
         if (drawable != null) {
             mWallpaperView.setImageDrawable(drawable);
+        }
+    }
+
+    void setCameraIconDrawable(Drawable drawable) {
+        if (drawable != null) {
+            mCameraIconView.setImageDrawable(drawable);
+            mCameraIconView.setVisibility(View.VISIBLE);
+            mCameraGlyph.setVisibility(View.GONE);
+        } else {
+            mCameraIconView.setImageDrawable(null);
+            mCameraIconView.setVisibility(View.GONE);
+            mCameraGlyph.setVisibility(View.VISIBLE);
         }
     }
 
@@ -414,15 +438,21 @@ final class WpLockCurtainView extends FrameLayout {
 
             ImageView iv = new ImageView(ctx);
             iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            Bitmap mono = b.iconPayload instanceof Drawable
-                    ? toMonochromeBadgeBitmap((Drawable) b.iconPayload, dp(20))
-                    : null;
-            if (mono != null) {
-                iv.setImageBitmap(mono);
+            int iconSizeDp = 18;
+            if (b.fromIconPack && b.iconPayload instanceof Drawable) {
+                iv.setImageDrawable((Drawable) b.iconPayload);
+                iconSizeDp = 21;
             } else {
-                iv.setImageDrawable(new FallbackDotDrawable());
+                Bitmap mono = b.iconPayload instanceof Drawable
+                        ? toMonochromeBadgeBitmap((Drawable) b.iconPayload, dp(20))
+                        : null;
+                if (mono != null) {
+                    iv.setImageBitmap(mono);
+                } else {
+                    iv.setImageDrawable(new FallbackDotDrawable());
+                }
             }
-            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(18), dp(18));
+            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(iconSizeDp), dp(iconSizeDp));
             iconLp.rightMargin = dp(5);
             item.addView(iv, iconLp);
 

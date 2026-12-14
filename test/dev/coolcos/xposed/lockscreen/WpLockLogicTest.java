@@ -3,8 +3,12 @@ package dev.coolcos.xposed.lockscreen;
 import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /** Host JVM assertions verifying pure WM10 lock screen logic. Run with `java -ea`. */
 public final class WpLockLogicTest {
@@ -15,6 +19,7 @@ public final class WpLockLogicTest {
         testDetailedStatusPriority();
         testGestureAndUdfps();
         testMonochromeIconExtraction();
+        testAppfilterParsingAndResolution();
         System.out.println("WpLockLogicTest: ALL PASSED");
     }
 
@@ -128,5 +133,53 @@ public final class WpLockLogicTest {
         assert WpLockLogic.extractMonochromePixels(aosp, s, s);
         assert ((aosp[0] >>> 24) & 0xFF) == 0;
         assert aosp[12 * s + 12] == 0xFFFFFFFF;
+    }
+
+    private static void testAppfilterParsingAndResolution() {
+        String[] full = WpLockLogic.parseAppfilterComponent(
+                "ComponentInfo{com.tencent.mm/com.tencent.mm.ui.LauncherUI}");
+        assert full != null && "com.tencent.mm".equals(full[0])
+                && "com.tencent.mm.ui.LauncherUI".equals(full[1]);
+
+        String[] shortCls = WpLockLogic.parseAppfilterComponent("ComponentInfo{com.tencent.mm/.ui.LauncherUI}");
+        assert shortCls != null && "com.tencent.mm.ui.LauncherUI".equals(shortCls[1]);
+
+        String[] alias = WpLockLogic.parseAppfilterComponent(":CAMERA");
+        assert alias != null && ":CAMERA".equals(alias[0]) && "".equals(alias[1]);
+
+        assert WpLockLogic.parseAppfilterComponent("broken") == null;
+        assert WpLockLogic.parseAppfilterComponent("") == null;
+
+        // Installed-package filter drops uninstalled apps while retaining installed apps & aliases.
+        Set<String> installed = new HashSet<>(Arrays.asList("com.tencent.mm", "com.android.dialer"));
+        Map<String, String> map = new HashMap<>();
+        WpLockLogic.putAppfilterEntry(map, installed,
+                "ComponentInfo{com.uninstalled.app/com.uninstalled.app.Main}", "nope");
+        WpLockLogic.putAppfilterEntry(map, installed,
+                "ComponentInfo{com.android.dialer/com.android.dialer.CallLogActivity}", "calllog");
+        WpLockLogic.putAppfilterEntry(map, installed,
+                "ComponentInfo{com.android.dialer/com.android.dialer.MainDialer}", "phone");
+        WpLockLogic.putAppfilterEntry(map, installed,
+                "ComponentInfo{com.tencent.mm/.ui.LauncherUI}", "wechat");
+        WpLockLogic.putAppfilterEntry(map, installed, ":CAMERA", "google_camera");
+
+        assert !map.containsKey("com.uninstalled.app") : "Uninstalled package should be skipped";
+        assert "phone".equals(WpLockLogic.resolveIconDrawableName(
+                map, "com.android.dialer", "com.android.dialer.MainDialer", null))
+                : "Exact launch activity must beat earlier package-level entry";
+        assert "calllog".equals(WpLockLogic.resolveIconDrawableName(
+                map, "com.android.dialer", "com.android.dialer.UnknownActivity", null))
+                : "Package fallback should work when exact activity misses";
+        assert "wechat".equals(WpLockLogic.resolveIconDrawableName(
+                map, "com.tencent.mm", ".ui.LauncherUI", null));
+        assert "google_camera".equals(WpLockLogic.resolveIconDrawableName(
+                map, "com.oplus.camera", "com.oplus.camera.Camera", ":CAMERA"));
+
+        // QuickBadge preserves fromIconPack flag when merging notifications.
+        List<WpLockLogic.QuickBadge> badges = WpLockLogic.buildQuickBadges(Arrays.asList(
+                new WpLockLogic.RawNotif("com.tencent.mm", "A", "1", 10, 1, false, false, "old", false),
+                new WpLockLogic.RawNotif("com.tencent.mm", "B", "2", 20, 1, false, false, "pack", true)
+        ));
+        assert badges.size() == 1 && badges.get(0).fromIconPack && "pack".equals(badges.get(0).iconPayload);
     }
 }

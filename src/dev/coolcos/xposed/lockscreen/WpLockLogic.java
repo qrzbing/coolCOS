@@ -30,9 +30,15 @@ final class WpLockLogic {
         final boolean ongoing;
         final boolean groupSummary;
         final Object iconPayload;
+        final boolean fromIconPack;
 
         RawNotif(String pkg, String title, String text, long postTime, int count,
                  boolean ongoing, boolean groupSummary, Object iconPayload) {
+            this(pkg, title, text, postTime, count, ongoing, groupSummary, iconPayload, false);
+        }
+
+        RawNotif(String pkg, String title, String text, long postTime, int count,
+                 boolean ongoing, boolean groupSummary, Object iconPayload, boolean fromIconPack) {
             this.pkg = pkg;
             this.title = title;
             this.text = text;
@@ -41,6 +47,7 @@ final class WpLockLogic {
             this.ongoing = ongoing;
             this.groupSummary = groupSummary;
             this.iconPayload = iconPayload;
+            this.fromIconPack = fromIconPack;
         }
     }
 
@@ -49,12 +56,14 @@ final class WpLockLogic {
         final int count;
         final long latestTime;
         final Object iconPayload;
+        final boolean fromIconPack;
 
-        QuickBadge(String pkg, int count, long latestTime, Object iconPayload) {
+        QuickBadge(String pkg, int count, long latestTime, Object iconPayload, boolean fromIconPack) {
             this.pkg = pkg;
             this.count = count;
             this.latestTime = latestTime;
             this.iconPayload = iconPayload;
+            this.fromIconPack = fromIconPack;
         }
     }
 
@@ -130,13 +139,14 @@ final class WpLockLogic {
             }
             QuickBadge prev = byPkg.get(n.pkg);
             if (prev == null) {
-                byPkg.put(n.pkg, new QuickBadge(n.pkg, n.count, n.postTime, n.iconPayload));
+                byPkg.put(n.pkg, new QuickBadge(n.pkg, n.count, n.postTime, n.iconPayload, n.fromIconPack));
             } else {
                 int mergedCount = prev.count + n.count;
                 long latest = Math.max(prev.latestTime, n.postTime);
-                Object icon = n.postTime >= prev.latestTime && n.iconPayload != null
-                        ? n.iconPayload : prev.iconPayload;
-                byPkg.put(n.pkg, new QuickBadge(n.pkg, mergedCount, latest, icon));
+                boolean useNew = n.postTime >= prev.latestTime && n.iconPayload != null;
+                Object icon = useNew ? n.iconPayload : prev.iconPayload;
+                boolean fromPack = useNew ? n.fromIconPack : prev.fromIconPack;
+                byPkg.put(n.pkg, new QuickBadge(n.pkg, mergedCount, latest, icon, fromPack));
             }
         }
         List<QuickBadge> result = new ArrayList<>(byPkg.values());
@@ -371,5 +381,111 @@ final class WpLockLogic {
             pixels[i] = (outA << 24) | 0x00FFFFFF;
         }
         return kept >= total * 0.025f;
+    }
+
+    /**
+     * Parses an ADW/Nova appfilter component attribute into {pkgOrAlias, fullClassName}.
+     * Handles both {@code ComponentInfo{pkg/cls}} (expanding leading '.' class names)
+     * and generic aliases such as {@code :CAMERA}.
+     */
+    static String[] parseAppfilterComponent(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String s = raw.trim();
+        if (s.isEmpty()) {
+            return null;
+        }
+        if (s.charAt(0) == ':') {
+            return new String[]{s, ""};
+        }
+        if (s.startsWith("ComponentInfo{")) {
+            s = s.substring("ComponentInfo{".length());
+        }
+        if (s.endsWith("}")) {
+            s = s.substring(0, s.length() - 1);
+        }
+        int slash = s.indexOf('/');
+        if (slash <= 0 || slash >= s.length() - 1) {
+            return null;
+        }
+        String pkg = s.substring(0, slash).trim();
+        String cls = s.substring(slash + 1).trim();
+        if (pkg.isEmpty() || cls.isEmpty()) {
+            return null;
+        }
+        if (cls.charAt(0) == '.') {
+            cls = pkg + cls;
+        }
+        return new String[]{pkg, cls};
+    }
+
+    /**
+     * Inserts one parsed appfilter mapping into {@code into}, skipping packages outside
+     * {@code allowedPackages} (when non-null) so huge icon packs stay tiny in SystemUI RAM.
+     */
+    static void putAppfilterEntry(
+            Map<String, String> into,
+            java.util.Set<String> allowedPackages,
+            String componentAttr,
+            String drawableAttr) {
+        if (into == null || drawableAttr == null) {
+            return;
+        }
+        String drawable = drawableAttr.trim();
+        if (drawable.isEmpty()) {
+            return;
+        }
+        String[] parsed = parseAppfilterComponent(componentAttr);
+        if (parsed == null) {
+            return;
+        }
+        String pkg = parsed[0];
+        String cls = parsed[1];
+        if (pkg.charAt(0) == ':') {
+            if (!into.containsKey(pkg)) {
+                into.put(pkg, drawable);
+            }
+            return;
+        }
+        if (allowedPackages != null && !allowedPackages.contains(pkg)) {
+            return;
+        }
+        String compKey = pkg + "/" + cls;
+        if (!into.containsKey(compKey)) {
+            into.put(compKey, drawable);
+        }
+        if (!into.containsKey(pkg)) {
+            into.put(pkg, drawable);
+        }
+    }
+
+    /** Resolves drawable name by exact launcher component, then package, then optional generic alias. */
+    static String resolveIconDrawableName(
+            Map<String, String> map,
+            String pkg,
+            String launchClassName,
+            String fallbackAlias) {
+        if (map == null || map.isEmpty()) {
+            return null;
+        }
+        if (pkg != null && !pkg.isEmpty()) {
+            if (launchClassName != null && !launchClassName.isEmpty()) {
+                String normalizedCls = launchClassName.charAt(0) == '.'
+                        ? (pkg + launchClassName) : launchClassName;
+                String exact = map.get(pkg + "/" + normalizedCls);
+                if (exact != null) {
+                    return exact;
+                }
+            }
+            String byPkg = map.get(pkg);
+            if (byPkg != null) {
+                return byPkg;
+            }
+        }
+        if (fallbackAlias != null && !fallbackAlias.isEmpty()) {
+            return map.get(fallbackAlias);
+        }
+        return null;
     }
 }

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist WM10 Metro 4-tile grid with OnePlus red accent tile -->
+    <path
+        android:fillColor="#E62F2F"
+        android:pathData="M30,30h21v21h-21z" />
+    <path
+        android:fillColor="#F5F5F7"
+        android:pathData="M57,30h21v21h-21z" />
+    <path
+        android:fillColor="#F5F5F7"
+        android:pathData="M30,57h21v21h-21z" />
+    <path
+        android:fillColor="#9A9AA8"
+        android:pathData="M57,57h21v21h-21z" />
+</vector>

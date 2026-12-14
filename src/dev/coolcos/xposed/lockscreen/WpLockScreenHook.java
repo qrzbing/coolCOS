@@ -37,15 +37,19 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XSharedPreferences;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
+import dev.coolcos.xposed.CoolCosPrefs;
 
 /**
  * LSPosed hook for ColorOS 16 SystemUI (com.android.systemui) providing a Windows 10 Mobile
@@ -89,6 +93,10 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
     private float mDepthFullShadeProgress;
     private float mLockShadeFraction;
     private int mAppliedBlur = -1;
+    private volatile XSharedPreferences mPrefs;
+    private volatile String mIconPackPkg = "";
+    private volatile IconPack mIconPack;
+    private volatile int mIconPackLoadGen;
 
     private final Runnable mSyncRunnable = new Runnable() {
         @Override
@@ -607,6 +615,7 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
             shadeRoot.getViewTreeObserver().addOnPreDrawListener(mPreDrawEnforcer);
         }
         refreshWallpaperAsync(true);
+        reloadIconPackAsync(true);
         log("Attached WpLockCurtainView at index " + insertIdx + " / " + shadeRoot.getChildCount());
     }
 
@@ -667,6 +676,7 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
                 } else if (Intent.ACTION_SCREEN_ON.equals(act)) {
                     mCurtain.updateClockAndDate();
                     refreshWallpaperAsync(false);
+                    reloadIconPackAsync(false);
                     scheduleNotifRefresh();
                     scheduleMediaRefresh();
                     scheduleSync();
@@ -675,6 +685,30 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
                 }
             }
         }, filter);
+
+        // Live reload signal from CoolCOS UI (never trusts extras; always re-reads trusted XSharedPreferences).
+        IntentFilter cfgFilter = new IntentFilter(CoolCosPrefs.ACTION_CONFIG_CHANGED);
+        ctx.registerReceiver(new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                reloadIconPackAsync(true);
+            }
+        }, cfgFilter, Context.RECEIVER_EXPORTED);
+
+        // Keep installed-package icon map current when apps or the selected icon pack change.
+        IntentFilter pkgFilter = new IntentFilter();
+        pkgFilter.addAction(Intent.ACTION_PACKAGE_ADDED);
+        pkgFilter.addAction(Intent.ACTION_PACKAGE_REMOVED);
+        pkgFilter.addAction(Intent.ACTION_PACKAGE_REPLACED);
+        pkgFilter.addDataScheme("package");
+        ctx.registerReceiver(new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (!mIconPackPkg.isEmpty()) {
+                    reloadIconPackAsync(true);
+                }
+            }
+        }, pkgFilter);
     }
 
     private void scheduleSync() {
@@ -1093,6 +1127,9 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
         if (mCurtain == null || mAppCtx == null) return;
         try {
             List<WpLockLogic.RawNotif> list = new ArrayList<>();
+            IconPack pack = mIconPack;
+            Map<String, Drawable> packCache = pack != null ? new HashMap<String, Drawable>() : null;
+            int densityDpi = mAppCtx.getResources().getDisplayMetrics().densityDpi;
             if (mNotifPipeline != null) {
                 Object all = XposedHelpers.callMethod(mNotifPipeline, "getAllNotifs");
                 if (all instanceof Collection<?>) {
@@ -1108,23 +1145,40 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
                         Bundle extras = n.extras;
                         String title = extras != null ? charSeqStr(extras.getCharSequence(Notification.EXTRA_TITLE)) : "";
                         String text = extras != null ? charSeqStr(extras.getCharSequence(Notification.EXTRA_TEXT)) : "";
+                        String pkg = sbn.getPackageName();
                         Drawable iconDrawable = null;
-                        try {
-                            Icon smallIcon = n.getSmallIcon();
-                            if (smallIcon != null) {
-                                iconDrawable = smallIcon.loadDrawable(mAppCtx);
+                        boolean fromIconPack = false;
+                        if (pack != null && !ongoing && !groupSummary
+                                && !WpLockLogic.isIgnoredQuickStatusPkg(pkg)) {
+                            if (packCache.containsKey(pkg)) {
+                                iconDrawable = packCache.get(pkg);
+                            } else {
+                                iconDrawable = pack.loadForPackage(mAppCtx, pkg, densityDpi);
+                                packCache.put(pkg, iconDrawable);
                             }
-                        } catch (Throwable ignored) {
+                            if (iconDrawable != null) {
+                                fromIconPack = true;
+                            }
+                        }
+                        if (iconDrawable == null) {
+                            try {
+                                Icon smallIcon = n.getSmallIcon();
+                                if (smallIcon != null) {
+                                    iconDrawable = smallIcon.loadDrawable(mAppCtx);
+                                }
+                            } catch (Throwable ignored) {
+                            }
                         }
                         list.add(new WpLockLogic.RawNotif(
-                                sbn.getPackageName(),
+                                pkg,
                                 title,
                                 text,
                                 sbn.getPostTime(),
                                 n.number > 1 ? n.number : 1,
                                 ongoing,
                                 groupSummary,
-                                iconDrawable));
+                                iconDrawable,
+                                fromIconPack));
                     }
                 }
             }
@@ -1132,6 +1186,62 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             logError("refreshNotifications error", t);
         }
+    }
+
+    private String readConfiguredIconPack() {
+        try {
+            XSharedPreferences prefs = mPrefs;
+            if (prefs == null || prefs.getFile() == null || !prefs.getFile().canRead()) {
+                prefs = new XSharedPreferences(CoolCosPrefs.MODULE_PKG, CoolCosPrefs.PREFS_NAME);
+                mPrefs = prefs;
+            }
+            prefs.reload();
+            String pkg = prefs.getString(CoolCosPrefs.KEY_LOCK_ICON_PACK, "");
+            return pkg == null ? "" : pkg.trim();
+        } catch (Throwable t) {
+            logError("readConfiguredIconPack error", t);
+            return "";
+        }
+    }
+
+    private void reloadIconPackAsync(final boolean force) {
+        final Context ctx = mAppCtx;
+        if (ctx == null) return;
+        final int gen = ++mIconPackLoadGen;
+        bgExecutor().execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String desired = readConfiguredIconPack();
+                    if (!force && desired.equals(mIconPackPkg)
+                            && (desired.isEmpty() || mIconPack != null)) {
+                        return;
+                    }
+                    IconPack loaded = desired.isEmpty() ? null : IconPack.load(ctx, desired);
+                    if (gen != mIconPackLoadGen) {
+                        return;
+                    }
+                    mIconPackPkg = desired;
+                    mIconPack = loaded;
+                    int dpi = ctx.getResources().getDisplayMetrics().densityDpi;
+                    final Drawable camIcon = loaded != null ? loaded.loadForCamera(ctx, dpi) : null;
+                    log("Icon pack active=" + (loaded != null
+                            ? loaded.getPackageName() + " (" + loaded.getMappedCount() + " entries)"
+                            : "system-default"));
+                    postMain(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (mCurtain != null) {
+                                mCurtain.setCameraIconDrawable(camIcon);
+                            }
+                            refreshNotifications();
+                        }
+                    });
+                } catch (Throwable t) {
+                    logError("reloadIconPackAsync error", t);
+                }
+            }
+        });
     }
 
     private void refreshMedia() {
