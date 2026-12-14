@@ -30,3 +30,10 @@ adb shell 'su -c "pm install -r /data/local/tmp/coolcos.apk && rm -f /data/local
 ```
 
 Enable **CoolCOS** in LSPosed Manager for `com.android.launcher` and/or `com.android.systemui`, then restart the scoped process(es).
+
+## Release
+
+GitHub Actions (`.github/workflows/release.yml`) runs only when a `v*` tag is pushed (or on manual dispatch):
+
+1. Update `android:versionCode` and `android:versionName` in `AndroidManifest.xml` and commit.
+2. Push a matching tag (e.g. `git tag v0.1.0 && git push origin main v0.1.0`) to automatically run unit tests, build a signed release APK, and publish a GitHub Release.

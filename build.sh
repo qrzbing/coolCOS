@@ -4,8 +4,19 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 : "${ANDROID_HOME:?Set ANDROID_HOME before running build.sh}"
 BUILD_TOOLS="${BUILD_TOOLS:-$ANDROID_HOME/build-tools/36.0.0}"
-ANDROID_JAR="${ANDROID_JAR:-$ANDROID_HOME/platforms/android-37.1/android.jar}"
+if [ -z "${ANDROID_JAR:-}" ]; then
+  for p in android-36 android-37.1 android-37.0 android-35; do
+    if [ -f "$ANDROID_HOME/platforms/$p/android.jar" ]; then
+      ANDROID_JAR="$ANDROID_HOME/platforms/$p/android.jar"
+      break
+    fi
+  done
+fi
+: "${ANDROID_JAR:?No compatible android.jar found under $ANDROID_HOME/platforms}"
 KEYSTORE="${KEYSTORE:-${ANDROID_USER_HOME:-$HOME/.android}/debug.keystore}"
+KEY_ALIAS="${KEY_ALIAS:-androiddebugkey}"
+KEYSTORE_PASS="${KEYSTORE_PASS:-android}"
+KEY_PASS="${KEY_PASS:-$KEYSTORE_PASS}"
 BUILD="$DIR/build"
 
 rm -rf "$BUILD"
@@ -53,13 +64,14 @@ with zipfile.ZipFile(sys.argv[1], "a", compression=zipfile.ZIP_DEFLATED) as z:
     z.write(sys.argv[2], "classes.dex")
 PY
 
-# 7. Align and sign APK
+# 7. Align and sign APK (passwords passed via env so they never appear in argv)
 "$BUILD_TOOLS/zipalign" -f 4 "$BUILD/unaligned.apk" "$BUILD/aligned.apk"
+KEYSTORE_PASS="$KEYSTORE_PASS" KEY_PASS="$KEY_PASS" \
 "$BUILD_TOOLS/apksigner" sign \
   --ks "$KEYSTORE" \
-  --ks-key-alias androiddebugkey \
-  --ks-pass pass:android \
-  --key-pass pass:android \
+  --ks-key-alias "$KEY_ALIAS" \
+  --ks-pass env:KEYSTORE_PASS \
+  --key-pass env:KEY_PASS \
   --out "$BUILD/coolcos.apk" \
   "$BUILD/aligned.apk"
 
