@@ -9,6 +9,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Pure formatting, notification ranking, and gesture threshold logic for WM10 lock screen.
@@ -22,6 +24,21 @@ public final class WpLockLogic {
     public static final String CORNER_FLASHLIGHT = "@flashlight";
     public static final String CORNER_NONE = "@none";
     public static final String CORNER_PKG_PREFIX = "pkg:";
+
+    private static final Pattern LEADING_COUNT_PATTERN = Pattern.compile(
+            "^\\s*[\\[【(（](\\d{1,4})(\\+?)\\s*(?:条(?:新消息|未读消息|消息|未读)?|條(?:新訊息|未讀訊息|訊息|未讀)?|new messages?|unread messages?|msgs?|messages?)[\\]】)）]",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern SUMMARY_COUNT_PATTERN = Pattern.compile(
+            "(\\d{1,4})(\\+?)\\s*(?:条新消息|条未读消息|条未读|條新訊息|條未讀訊息|條未讀|new messages?|unread messages?)",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern SENT_SUMMARY_COUNT_PATTERN = Pattern.compile(
+            "(?:发来|發來|共有|共|还有|還有)\\s*(\\d{1,4})(\\+?)\\s*(?:条|條)(?:新?消息|新?訊息|未读|未讀)");
+    private static final Pattern TITLE_COUNT_PATTERN = Pattern.compile(
+            "\\s*[\\[【(（](\\d{1,4})(\\+?)\\s*(?:条(?:新消息|未读消息|消息|未读)?|條(?:新訊息|未讀訊息|訊息|未讀)?|new messages?|unread messages?|msgs?|messages?)[\\]】)）]\\s*$",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern META_COUNT_PATTERN = Pattern.compile(
+            "(\\d{1,4})(\\+?)\\s*(?:条新消息|条未读消息|条消息|条未读|條新訊息|條未讀訊息|條訊息|條未讀|new messages?|unread messages?|messages?|msgs?)",
+            Pattern.CASE_INSENSITIVE);
 
     private WpLockLogic() {}
 
@@ -139,6 +156,11 @@ public final class WpLockLogic {
         Map<String, QuickBadge> byPkg = new LinkedHashMap<>();
         for (RawNotif n : notifs) {
             if (n == null || n.ongoing || n.groupSummary || isIgnoredQuickStatusPkg(n.pkg)) {
+                continue;
+            }
+            boolean hasText = (n.title != null && !n.title.trim().isEmpty())
+                    || (n.text != null && !n.text.trim().isEmpty());
+            if (!hasText) {
                 continue;
             }
             QuickBadge prev = byPkg.get(n.pkg);
@@ -515,6 +537,60 @@ public final class WpLockLogic {
             }
         }
         return CORNER_CAMERA;
+    }
+
+    /**
+     * Extracts unread message count matching Omalauncher LiveTileNotifications: combines
+     * Notification.number, structured MessagingStyle/InboxStyle counts, and collapsed
+     * counters used by QQ/WeChat (e.g. "群名(4条新消息)", "[32条] 张三: ...", "2个联系人发来5条消息").
+     */
+    static int extractNotificationCount(
+            int number,
+            String title,
+            String text,
+            String[] extraMeta,
+            String extraBody,
+            int structuredCount) {
+        int best = Math.max(number > 1 ? number : 1, structuredCount);
+        String[] bodies = new String[]{text, extraBody};
+        for (String body : bodies) {
+            if (body == null || body.trim().isEmpty()) continue;
+            best = Math.max(best, matchCount(LEADING_COUNT_PATTERN, body));
+            best = Math.max(best, matchCount(SUMMARY_COUNT_PATTERN, body));
+            best = Math.max(best, matchCount(SENT_SUMMARY_COUNT_PATTERN, body));
+        }
+        best = Math.max(best, matchMetaCount(title));
+        if (extraMeta != null) {
+            for (String meta : extraMeta) {
+                best = Math.max(best, matchMetaCount(meta));
+            }
+        }
+        return best;
+    }
+
+    private static int matchMetaCount(String meta) {
+        if (meta == null || meta.trim().isEmpty()) {
+            return 0;
+        }
+        int best = matchCount(TITLE_COUNT_PATTERN, meta);
+        best = Math.max(best, matchCount(LEADING_COUNT_PATTERN, meta));
+        best = Math.max(best, matchCount(META_COUNT_PATTERN, meta));
+        return best;
+    }
+
+    private static int matchCount(Pattern pattern, String input) {
+        Matcher m = pattern.matcher(input);
+        if (!m.find()) {
+            return 0;
+        }
+        try {
+            int digits = Integer.parseInt(m.group(1));
+            boolean hasPlus = "+".equals(m.group(2));
+            int value = hasPlus ? Math.max(digits + 1, 100) : digits;
+            return value >= 2 ? Math.min(value, 999) : 0;
+        } catch (NumberFormatException ignored) {
+            return 0;
+        }
     }
 
     /** Extracts the target package name for a custom app shortcut, or null for built-in actions. */

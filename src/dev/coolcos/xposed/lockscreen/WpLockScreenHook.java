@@ -3,6 +3,7 @@ package dev.coolcos.xposed.lockscreen;
 import android.app.ActivityOptions;
 import android.app.AlarmManager;
 import android.app.Notification;
+import android.app.Person;
 import android.app.WallpaperManager;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
@@ -27,6 +28,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.Parcelable;
 import android.provider.MediaStore;
 import android.service.notification.StatusBarNotification;
 import android.text.format.DateFormat;
@@ -1363,8 +1365,25 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
                                 || (n.flags & Notification.FLAG_FOREGROUND_SERVICE) != 0;
                         boolean groupSummary = (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0;
                         Bundle extras = n.extras;
-                        String title = extras != null ? charSeqStr(extras.getCharSequence(Notification.EXTRA_TITLE)) : "";
-                        String text = extras != null ? charSeqStr(extras.getCharSequence(Notification.EXTRA_TEXT)) : "";
+                        String title = safeExtraString(extras, Notification.EXTRA_TITLE);
+                        String bigTitle = safeExtraString(extras, Notification.EXTRA_TITLE_BIG);
+                        String subText = safeExtraString(extras, Notification.EXTRA_SUB_TEXT);
+                        String summaryText = safeExtraString(extras, Notification.EXTRA_SUMMARY_TEXT);
+                        String bigText = safeExtraString(extras, Notification.EXTRA_BIG_TEXT);
+                        String text = safeExtraString(extras, Notification.EXTRA_TEXT);
+                        if (text.isEmpty()) {
+                            text = bigText;
+                        }
+                        int structuredCount = Math.max(
+                                readMessagingMessageCount(extras),
+                                readInboxLineCount(extras));
+                        int msgCount = WpLockLogic.extractNotificationCount(
+                                n.number,
+                                title,
+                                text,
+                                new String[]{bigTitle, subText, summaryText},
+                                bigText.equals(text) ? "" : bigText,
+                                structuredCount);
                         String pkg = sbn.getPackageName();
                         Drawable iconDrawable = null;
                         boolean fromIconPack = false;
@@ -1394,7 +1413,7 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
                                 title,
                                 text,
                                 sbn.getPostTime(),
-                                n.number > 1 ? n.number : 1,
+                                msgCount,
                                 ongoing,
                                 groupSummary,
                                 iconDrawable,
@@ -1690,6 +1709,69 @@ public final class WpLockScreenHook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
             return fallback;
         }
+    }
+
+    private static String safeExtraString(Bundle extras, String key) {
+        if (extras == null) return "";
+        try {
+            return charSeqStr(extras.getCharSequence(key)).trim();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static int readInboxLineCount(Bundle extras) {
+        if (extras == null) return 0;
+        try {
+            CharSequence[] lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
+            if (lines == null) return 0;
+            int count = 0;
+            for (CharSequence line : lines) {
+                if (line != null && !line.toString().trim().isEmpty()) {
+                    count++;
+                }
+            }
+            return count;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static int readMessagingMessageCount(Bundle extras) {
+        if (extras == null) return 0;
+        try {
+            Parcelable[] raw = extras.getParcelableArray(Notification.EXTRA_MESSAGES, Parcelable.class);
+            if (raw == null || raw.length == 0) return 0;
+            List<Notification.MessagingStyle.Message> msgs =
+                    Notification.MessagingStyle.Message.getMessagesFromBundleArray(raw);
+            if (msgs == null || msgs.size() <= 1) {
+                return msgs != null ? msgs.size() : 0;
+            }
+            Person self = extras.getParcelable(Notification.EXTRA_MESSAGING_PERSON, Person.class);
+            int incoming = 0;
+            for (int i = 0; i < msgs.size(); i++) {
+                Person sender = msgs.get(i).getSenderPerson();
+                if (sender != null && (self == null || !samePerson(sender, self))) {
+                    incoming++;
+                }
+            }
+            return incoming > 0 ? incoming : msgs.size();
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static boolean samePerson(Person a, Person b) {
+        String ak = a.getKey();
+        String bk = b.getKey();
+        if (ak != null && !ak.isEmpty() && bk != null && !bk.isEmpty()) {
+            return ak.equals(bk);
+        }
+        if (a.getUri() != null && a.getUri().equals(b.getUri())) {
+            return true;
+        }
+        return a.getName() != null && b.getName() != null
+                && a.getName().toString().equals(b.getName().toString());
     }
 
     private static String charSeqStr(CharSequence cs) {

@@ -21,6 +21,7 @@ public final class WpLockLogicTest {
         testMonochromeIconExtraction();
         testAppfilterParsingAndResolution();
         testCornerActionNormalization();
+        testCollapsedNotificationCounting();
         System.out.println("WpLockLogicTest: ALL PASSED");
     }
 
@@ -198,5 +199,33 @@ public final class WpLockLogicTest {
         assert WpLockLogic.cornerTargetPackage("@camera") == null;
         assert WpLockLogic.cornerTargetPackage("@flashlight") == null;
         assert WpLockLogic.cornerTargetPackage("@none") == null;
+    }
+
+    private static void testCollapsedNotificationCounting() {
+        // QQ collapsed group title: "NUAA Black Yuan Club(4条新消息)" with n.number = 0
+        assert WpLockLogic.extractNotificationCount(
+                0, "NUAA Black Yuan Club(4条新消息)", "Griffin: ada才有fp8", null, "", 0) == 4;
+        // WeChat leading bracket counter in body
+        assert WpLockLogic.extractNotificationCount(
+                0, "开发群", "[32条] 张三: 晚上聚餐", null, "", 0) == 32;
+        // Chinese summary sentence
+        assert WpLockLogic.extractNotificationCount(
+                0, "微信", "2个联系人发来5条消息", null, "", 0) == 5;
+        // Plus suffix ("99+")
+        assert WpLockLogic.extractNotificationCount(
+                0, "大群(99+条新消息)", "hi", null, "", 0) == 100;
+        // English messaging summary
+        assert WpLockLogic.extractNotificationCount(
+                0, "Telegram", "3 new messages", null, "", 0) == 3;
+        // Structured MessagingStyle / InboxStyle count beats n.number = 1
+        assert WpLockLogic.extractNotificationCount(
+                1, "Alice", "latest msg", null, "", 6) == 6;
+        // Plain single message stays 1 (and numbers inside chat text don't false-trigger)
+        assert WpLockLogic.extractNotificationCount(
+                0, "Alice", "明天8点见", null, "", 0) == 1;
+        // Blank notifications do not create phantom badges
+        assert WpLockLogic.buildQuickBadges(Collections.singletonList(
+                new WpLockLogic.RawNotif("com.silent", "", "   ", 10, 1, false, false, null)
+        )).isEmpty();
     }
 }
